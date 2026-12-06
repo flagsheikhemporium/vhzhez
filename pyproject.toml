@@ -1,0 +1,50 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aura-format"
+version = "1.0.0"
+description = "Compact columnar file format for time series, market data and order books"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = ["numpy>=1.22"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Archiving :: Compression",
+]
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=14.0"]
+polars = ["polars>=1.0", "pyarrow>=14.0"]
+dev = ["pytest>=7.0", "pyarrow>=14.0"]
+
+[project.urls]
+Repository = "https://github.com/curvefit/aura"
+Specification = "https://github.com/curvefit/aura/blob/main/docs/SPEC.md"
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+packages = ["aura"]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+
+# Wheels (CI builds and tests them for macOS arm64 and Linux aarch64; nothing is published). The tests run
+# against the installed wheel from a copy of python/tests.
+[tool.cibuildwheel]
+build = "cp310-* cp311-* cp312-* cp313-* cp314-*"
+skip = "*-musllinux_*"
+test-requires = ["pytest>=7.0", "pyarrow>=14.0"]
+test-sources = ["python/tests"]
+test-command = "python -m pytest -q python/tests"

@@ -1,0 +1,4 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+aura-plan version=11 block_rows=65536 profile=default time=-
+wide: int64 kind=int64 pred=raw pos=0
+classes_nulls: int64 kind=int64 pred=raw flags=nullable pos=1

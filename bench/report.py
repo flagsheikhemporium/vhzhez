@@ -1,0 +1,801 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+"""Markdown tables and the size chart from the results JSON of bench/run.py, in the style of tparquet's benchmark
+report (a summary per data type with bold ratios such as `0.491x`, then a size table and a speed table per data
+type), plus the four column order-book table and a table of every place where a competitor beats Aura.
+
+    python bench/report.py results.json [more.json ...] --out tables.md [--svg docs/benchmark-size.svg] [--readme README.md]
+
+`--readme README.md` rewrites the README's generated parts in place: the lines between `<!-- HEADLINE:BEGIN ... -->`
+and `<!-- HEADLINE:END -->` (a few headline numbers) and between `<!-- TABLES:BEGIN ... -->` and `<!-- TABLES:END -->`
+(size and full read per data type, the order-book tables: the file against the other files, the replay arrays
+against raw DBN records).
+
+Several JSON files are merged (the public and the private run, for example). Private files (an id with `_priv_`)
+are called "private feed A", "B", "C" in order; their paths and providers are not in the JSON this reads.
+Nothing is computed that the JSON does not hold: a missing cell is "-" and a failed one says why in the JSON.
+The size chart is the file size of each format relative to Parquet default per file and in total (the 1x line),
+`--svg docs/benchmark-size.svg` writes `benchmark-size-light.svg` and `benchmark-size-dark.svg`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import pathlib
+import statistics
+
+FORMATS = [("parquet_zstd19", "Parquet zstd 19"), ("parquet_zstd19_tuned", "Parquet zstd 19 tuned"), ("tparquet", "tparquet"),
+           ("vortex", "Vortex"), ("vortex_compact", "Vortex compact"), ("parquet_default", "Parquet default (snappy)"),
+           ("parquet_tuned", "Parquet zstd 3 tuned"), ("csv_gz6", "CSV.gz 6"), ("csv_gz9", "CSV.gz 9"), ("csv_zst19", "CSV.zst 19"),
+           ("ipc_zstd19", "Arrow IPC zstd 19"), ("ipc_none", "Arrow IPC"), ("orc_zstd", "ORC zstd"), ("lance", "Lance"),
+           ("dbn", "DBN"), ("dbn_zst", "DBN zstd 3"), ("dbn_zst19", "DBN zstd 19"), ("aura", "Aura"), ("aura_fold", "Aura, book form (opt-in)")]
+BASE = "parquet_zstd19"  # every "x Parquet" ratio and the size chart use this line, never a cheap level
+HEAD = ["parquet_zstd19", "parquet_zstd19_tuned", "tparquet", "vortex", "vortex_compact"]
+SIZE_FORMATS = ["parquet_default", "parquet_tuned", "tparquet", "dbn_zst", "dbn", "aura"]
+GROUPS = ["Trades", "Quotes (top of book)", "Order books", "Bars and metrics", "Other"]
+
+
+def group_of(t: str) -> str:
+    t = t.lower()
+    if "book" in t or "l2" in t:
+        return "Order books"
+    if "trade" in t:
+        return "Trades"
+    if "quote" in t or "top of book" in t or "bbo" in t:
+        return "Quotes (top of book)"
+    if "bar" in t or "metric" in t or "funding" in t or "ticker" in t:
+        return "Bars and metrics"
+    return "Other"
+
+
+def load(paths: list[str]) -> tuple[dict, dict]:
+    files: dict = {}
+    runs: dict = {}
+    for p in paths:
+        d = json.load(open(p))
+        for k, v in d["files"].items():
+            if "formats" in v or "scenarios" in v or "arrow" in v:
+                files.setdefault(k, {}).update(v)
+        runs[p] = (d.get("environment") or {}, d.get("not_measured", []), d.get("floors_file"))
+    return files, runs
+
+
+def labels(files: dict) -> dict:
+    priv = sorted(k for k in files if "_priv_" in k)
+    out = {k: k for k in files}
+    for i, k in enumerate(priv):
+        out[k] = f"private feed {chr(65 + i)}"
+    return out
+
+
+NOISY = 1.5  # a read cell whose timed runs spread (slowest / fastest) over 1.5x is marked noisy (`*`)
+
+
+def noisy(res: dict, key: str, op: str | None, f: str, one: bool = True) -> bool:
+    """True when the timed runs of this read cell spread over NOISY: on a shared machine its median is unsure."""
+    r = res.get(key, {}).get(op, {}).get(f) if op else None
+    runs = (r or {}).get("cpu_s" if one else "wall_s") or []
+    return bool(runs) and min(runs) > 0 and max(runs) / min(runs) > NOISY
+
+
+def ratio(x: float | None, y: float | None) -> str:
+    return f"**{x / y:.3f}x**" if x and y else "-"
+
+
+def mb(n: float) -> str:
+    return f"{n / 1e6:,.2f}"
+
+
+def fmt_b(n) -> str:
+    return f"{int(n):,}" if n else "-"
+
+
+def t_read(res: dict, key: str, op: str, f: str, one: bool = True) -> float | None:
+    """Seconds of a read: CPU time on one thread (steadier on a shared machine), wall time on several."""
+    r = res.get(key, {}).get(op, {}).get(f)
+    if not r or "median_s" not in r:
+        return None
+    return r["cpu_median_s"] if (one and "cpu_median_s" in r) else r["wall_median_s"]
+
+
+def cyc(res: dict, op: str, f: str) -> float | None:
+    r = res.get("timing_1t", {}).get(op, {}).get(f)
+    c = (r or {}).get("counters")
+    return c["cycles"] if c and c.get("complete") else None
+
+
+def tables(files: dict, runs: dict) -> str:
+    lab = labels(files)
+    out: list[str] = ["# Benchmark tables (generated by bench/report.py; do not edit by hand)", ""]
+    for p, (env, notm, fl) in runs.items():
+        out.append(f"- Run `{pathlib.Path(p).name}`: commit `{env.get('git_commit', '?')[:8]}`"
+                   f"{' (dirty)' if env.get('git_dirty') else ''}, {env.get('machine', {}).get('cpu', env.get('cpu', '?'))}, "
+                   f"{env.get('files_read_from', env.get('files_on', '?'))}, load average at start {env.get('loadavg_at_start', env.get('loadavg_start', '?'))}, "
+                   f"pyarrow {env.get('pyarrow', '?')}, tparquet {env.get('tparquet', '?')}, databento-dbn {env.get('databento_dbn', '?')}.")
+        out.append(f"  Command: `{env.get('command', ' '.join(env.get('argv', [])))}`")
+        for n in notm:
+            out.append(f"  Not measured: {n}")
+    out += ["",
+            "Sizes are file bytes. Times: one thread rows are CPU time of the pinned thread (cycles where counted), "
+            "four thread rows are wall time. Every read is of the file's bytes already in RAM into the format's natural "
+            "in-memory form: Aura NumPy/Arrow, Parquet and tparquet Arrow, DBN records. Ratios are bold; below 1 means "
+            "Aura is smaller or faster than the other format.", ""]
+    by: dict = {g: [] for g in GROUPS}
+    for k, r in files.items():
+        if "formats" in r:
+            by[group_of(r["type"])].append(k)
+    files_all = files
+    files = {k: r for k, r in files.items() if "formats" in r}
+
+    present = [f for f, _ in FORMATS if any("bytes" in r["formats"].get(f, {}) for r in files.values())]
+    nm = dict(FORMATS)
+    head = [f for f in HEAD if f in present]
+
+    def tot_bytes(ks, f):
+        return sum(files[k]["formats"].get(f, {}).get("bytes", 0) for k in ks) if all("bytes" in files[k]["formats"].get(f, {}) for k in ks) else None
+
+    # ---- summary: size
+    out += ["## Size summary per data type", "",
+            "Parquet zstd 19 is the Parquet line every ratio uses (level 3 would flatter Aura's size lead less; it is shown only for write-time context). "
+            "A `-` is a format that could not hold every file of the type (see the notes) or one that is not installed.", "",
+            "| Data type | Files | Rows | " + " | ".join(nm[f] for f in head) + " | Aura | " + " | ".join(f"Aura / {nm[f]}" for f in head) + " |",
+            "| :--- | ---: | ---: | " + " | ".join("---:" for _ in head) + " | ---: | " + " | ".join("---:" for _ in head) + " |"]
+    groups_rows = [(g, by[g]) for g in GROUPS if by[g]] + [("**All**", list(files))]
+    for g, ks in groups_rows:
+        tb = {f: tot_bytes(ks, f) for f in present}
+        out.append(f"| {g} | {len(ks)} | {sum(files[k]['rows'] for k in ks):,} | " + " | ".join(f"{mb(tb[f])} MB" if tb[f] else "-" for f in head) +
+                   f" | {mb(tb['aura'])} MB | " + " | ".join(ratio(tb["aura"], tb[f]) for f in head) + " |")
+    out.append("")
+    other = [f for f in present if f not in head and f not in ("aura", "aura_fold")]
+    out += ["### Every other format: total size relative to Aura (x Aura: above 1 is larger than Aura)", "",
+            "| Data type | " + " | ".join(nm[f] for f in other) + " |", "| :--- | " + " | ".join("---:" for _ in other) + " |"]
+    for g, ks in groups_rows:
+        tb = {f: tot_bytes(ks, f) for f in present}
+        out.append(f"| {g} | " + " | ".join((f"{tb[f] / tb['aura']:.2f}x" if tb[f] and tb["aura"] else "-") for f in other) + " |")
+    out.append("")
+
+    # ---- summary: speed (MB/s of Arrow data)
+    def speed_rows(title: str, key: str, op: str | None, one: bool) -> None:
+        cols = [f for f in present if f not in ("aura", "aura_fold")] + ["aura"] + (["aura_fold"] if "aura_fold" in present else [])
+        out.extend([f"### {title}", "", "MB/s of Arrow data (higher is faster), totals over the files of the type; a `-` is a format that has no figure for every file of the type "
+                    "(DBN holds only the files it has a record mapping for).", "",
+                    "| Data type | Arrow data | " + " | ".join(nm[f] for f in cols) + " | Aura / Parquet zstd 19 (time) | Aura / tparquet (time) | Aura / Vortex (time) |",
+                    "| :--- | ---: | " + " | ".join("---:" for _ in cols) + " | ---: | ---: | ---: |"])
+        for g, ks in groups_rows:
+            nb = sum(files[k]["arrow_bytes"] for k in ks)
+            cells, secs = [], {}
+            for f in cols:
+                if op is None:
+                    vals = [files[k]["formats"].get(f, {}).get("write_s") for k in ks]
+                else:
+                    vals = [t_read(files[k], key, op, f, one) for k in ks]
+                got = [v for v in vals if v]
+                if len(got) == len(ks) and got:
+                    secs[f] = sum(got)
+                    cells.append(f"{nb / secs[f] / 1e6:,.0f}" + ("*" if op and any(noisy(files[k], key, op, f, one) for k in ks) else ""))
+                else:
+                    cells.append("-")
+            out.append(f"| {g} | {mb(nb)} MB | " + " | ".join(cells) + f" | {ratio(secs.get('aura'), secs.get(BASE))} | "
+                       f"{ratio(secs.get('aura'), secs.get('tparquet'))} | {ratio(secs.get('aura'), secs.get('vortex'))} |")
+        out.append("")
+    out += ["## Speed summary per data type", ""]
+    speed_rows("Write", "", None, True)
+    speed_rows("Full read, one thread", "timing_1t", "full", True)
+    speed_rows("Full read, four threads", "timing_mt", "full", False)
+    speed_rows("1% time-window read, one thread (all columns)", "timing_1t", "window", True)
+    speed_rows("One-column read, one thread", "timing_1t", "column", True)
+
+    # ---- per group detail
+    for g in GROUPS:
+        ks = by[g]
+        if not ks:
+            continue
+        cols = [f for f in present if f not in ("aura", "aura_fold")] + ["aura"] + (["aura_fold"] if "aura_fold" in present else [])
+        out += [f"## {g}", "", "### Size (bytes)", "",
+                "| File | Rows | " + " | ".join(nm[f] for f in cols) + " | Aura / Parquet zstd 19 | Aura / tparquet | Aura / Vortex compact |",
+                "| :--- | ---: | " + " | ".join("---:" for _ in cols) + " | ---: | ---: | ---: |"]
+        for k in ks:
+            f = files[k]["formats"]
+            b = {n: f.get(n, {}).get("bytes") for n in cols}
+            out.append(f"| {lab[k]} | {files[k]['rows']:,} | " + " | ".join(fmt_b(b[n]) for n in cols) +
+                       f" | {ratio(b['aura'], b.get(BASE))} | {ratio(b['aura'], b.get('tparquet'))} | {ratio(b['aura'], b.get('vortex_compact'))} |")
+        out.append("")
+        for title, key, op, one, unit in (("Write time", "", None, True, "ms"), ("Full read, one thread", "timing_1t", "full", True, "ms"),
+                                          ("Full read, four threads (wall)", "timing_mt", "full", False, "ms"),
+                                          ("1% time-window read, one thread", "timing_1t", "window", True, "ms"),
+                                          ("One-column read, one thread", "timing_1t", "column", True, "ms")):
+            out += [f"### {title} ({unit})", "",
+                    "| File | " + " | ".join(nm[f] for f in cols) + " | Aura / Parquet zstd 19 | Aura / tparquet | Aura / Vortex |",
+                    "| :--- | " + " | ".join("---:" for _ in cols) + " | ---: | ---: | ---: |"]
+            for k in ks:
+                v = {}
+                for f in cols:
+                    v[f] = files[k]["formats"].get(f, {}).get("write_s") if op is None else t_read(files[k], key, op, f, one)
+                out.append(f"| {lab[k]} | " + " | ".join((f"{v[f] * 1e3:,.1f}" + ("*" if noisy(files[k], key, op, f, one) else "")) if v[f] else "-" for f in cols) +
+                           f" | {ratio(v['aura'], v.get(BASE))} | {ratio(v['aura'], v.get('tparquet'))} | {ratio(v['aura'], v.get('vortex'))} |")
+            out.append("")
+        # cycles, one thread
+        out += ["### Full read, one thread: cycles, instructions and branch misses per row (counted for the measuring thread; `-` where the format decodes on other threads)", "",
+                "| File | " + " | ".join(n for _, n in FORMATS) + " |", "| :--- | " + " | ".join("---:" for _ in FORMATS) + " |"]
+        for k in ks:
+            cells = []
+            for f, _ in FORMATS:
+                r = files[k].get("timing_1t", {}).get("full", {}).get(f, {})
+                c = r.get("counters")
+                cells.append(f"{c['cycles'] / files[k]['rows']:,.1f} / {c['instructions'] / files[k]['rows']:,.1f} / {c['branch_misses'] / files[k]['rows']:.3f}"
+                             if c and c.get("complete") else "-")
+            out.append(f"| {lab[k]} | " + " | ".join(cells) + " |")
+        out += ["", "(cycles / instructions / branch misses per row)", ""]
+        # iteration
+        out += ["### Record iteration (decode plus a pass over two fields), one pinned core: millions of records per second and cycles per record", "",
+                "| File | Parquet | Parquet tuned | tparquet | DBN NumPy | DBN zstd NumPy | DBN crate | DBN zstd crate | Aura read | Aura scan |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for k in ks:
+            it = files[k].get("iteration", {}).get("results", {})
+            cells = []
+            for lbl in ("parquet_default", "parquet_tuned", "tparquet", "dbn_numpy", "dbn_zst_numpy", "dbn_rust_decoder", "dbn_zst_rust_decoder", "aura_read", "aura_scan"):
+                r = it.get(lbl)
+                cells.append(f"{r['per_s'] / 1e6:,.1f} / {r.get('cycles_per_unit', 0):,.0f}" if r and "per_s" in r else "-")
+            out.append(f"| {lab[k]} | " + " | ".join(cells) + " |")
+        out.append("")
+
+    # ---- order books
+    books = [k for k in files if files[k].get("book_columns") and "formats" in files[k]["book_columns"]]
+    if books:
+        out += ["## Order books: four separate columns", "",
+                "The unit is one update row (one level update = one DBN record). The four columns are never added up: "
+                "**size** is the compressed file on disk, **decode** the cycles from the file's bytes in RAM to the in-memory form "
+                "(Aura: replay arrays; DBN zstd: DBN records; Parquet and tparquet: Arrow), **memory** the bytes of that form, "
+                "**replay** the cycles to apply every update and have the best bid and ask after each (one pinned thread, user-space "
+                "cycles from perf_event_open). Replay rows are labelled: *batched* writes the best after every update into a small "
+                "reused buffer; *one by one* is the caller's own loop (Aura's inline step; the competitors have no equivalent). "
+                "DBN's file is its in-memory form (decode is a view); Parquet and tparquet replay is the plain C loop of "
+                "`bench/replay.c` over the Arrow columns (preparing the columns is not counted; its wall time is in the JSON).", ""]
+        for k in books:
+            bc = files[k]["book_columns"]
+            fm = bc["formats"]
+            out += [f"### {lab[k]} ({bc['updates']:,} updates)", "",
+                    "| Format | Size (bytes/update) | Decode (cycles/update) | Memory (bytes/update) | Replay batched (cycles/update) | Replay one by one (cycles/update) | Replay instructions / branch misses (batched) |",
+                    "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            for f, n in FORMATS:
+                x = fm.get(f)
+                if not x:
+                    continue
+                rb = x.get("replay_batched", {})
+                ro = x.get("replay_one_by_one", {})
+
+                def num(v, nd=2):
+                    return "-" if v is None or v != v else f"{v:,.{nd}f}"
+                ib = (f"{rb['instructions']:,.1f} / {rb['branch_misses']:.3f}" if rb.get("instructions") is not None else "-")
+                if f == "aura" and str(x.get("note", "")).startswith("the opt-in"):
+                    n = "Aura, book form (opt-in)"
+                out.append(f"| {n} | {num(x.get('size_bytes_per_update'))} | {num(x.get('decode', {}).get('cycles'))} | "
+                           f"{num(x.get('memory_bytes_per_update'))} | {num(rb.get('cycles'))} | {num(ro.get('cycles'))} | {ib} |")
+            dbo = fm.get("dbn", {}).get("replay_batched_optimised")
+            if dbo:
+                out.append(f"| DBN, optimised loop | - | - | - | {dbo['cycles']:,.2f} | - | {dbo['instructions']:,.1f} / {dbo['branch_misses']:.3f} |")
+            a = fm.get("aura", {})
+            for lbl, key in (("Aura one by one, levels only", "replay_one_by_one_levels"), ("Aura apply only (floor)", "replay_apply_only")):
+                if key in a:
+                    out.append(f"| {lbl} | - | - | - | - | {a[key]['cycles']:,.2f} | {a[key]['instructions']:,.1f} / {a[key]['branch_misses']:.3f} |")
+            out.append("")
+            out.append(f"Core {bc['core']}, load average {bc['loadavg_before']} before; Aura memory counts rows, price tables, starting books, clears and group rows "
+                       f"({a.get('memory_rows_bytes_per_update', 0):.1f} bytes per update are the index and size arrays). "
+                       f"Parquet and tparquet memory is the whole decoded table; the columns a replay reads are "
+                       f"{fm.get('parquet_default', {}).get('memory_replay_columns_bytes_per_update', float('nan')):.1f} bytes per update.")
+            out.append("")
+        out += ["### End-to-end replay (file to best bid and ask after every message), messages per second", "",
+                "| File | threads | Aura | Parquet | Parquet tuned | tparquet | DBN | DBN zstd |", "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for k in books:
+            rp = files[k].get("replay", {})
+            for th in ("1t", "4t"):
+                d = rp.get(th, {}).get("best", {})
+                cells = []
+                for f in ("aura", "parquet_default", "parquet_tuned", "tparquet", "dbn", "dbn_zst"):
+                    m = d.get(f)
+                    cells.append(f"{m['messages_per_s'] / 1e6:,.2f} M" if m and "messages_per_s" in m else "-")
+                out.append(f"| {lab[k]} | {th} | " + " | ".join(cells) + " |")
+        out.append("")
+
+    out += scenario_tables(files_all, lab)
+    out += scen3_variants(files_all, lab)
+    out += many_books_tables(files_all, lab)
+
+
+    # ---- notes on the competitor set
+    out += ["## The competitor set: what each line is", "",
+            "- **Parquet default (snappy)**: `pq.write_table(t, path)`, what people have on disk. **Parquet zstd 19**: zstd level 19, otherwise the defaults; the line every \"x Parquet\" ratio and the size chart use. "
+            "**Parquet zstd 19 tuned**: for every column the encoding (dictionary, plain, byte-stream-split for floats, delta for integers and times, delta byte array for text) that gives the smallest zstd-19 file on the first 262,144 rows (trial writes counted in the write time), 65,536-row groups. "
+            "A fixed recipe (byte-stream-split on every float column, dictionary on the rest) was tried first and was larger than the defaults on trades (36.8 MB against 20.0 MB), which is why the encodings are chosen per column. **Parquet zstd 3 tuned**: the same recipe at level 3, for write-time context only.",
+            "- **tparquet**: `tparquet.write_table(..., level=12, base=\"zstd(22)\")`, its strongest documented settings (pcodec level 12, zstd level 22 for the columns that keep a general codec).",
+            "- **CSV.gz 6 / 9, CSV.zst 19**: `pyarrow.csv.write_csv` text, compressed by gzip (level 6 is the default, 9 the strongest) and zstd 19; read with `pyarrow.csv.read_csv` with the column types given (no inference), one thread or four.",
+            "- **Arrow IPC zstd 19 / uncompressed**: Feather v2 files; the uncompressed file is Arrow's in-memory form, a read of it is a view of the bytes.",
+            "- **Vortex / Vortex compact**: `vortex-data` 0.95.0, `VortexWriteOptions.default()` and `.compact()`; reads through `to_arrow`, the file memory-mapped (it lives in RAM); worker threads set with `vortex.set_worker_threads` (1 and 4); string columns come back as string views and are cast back before the exactness check.",
+            "- **ORC zstd**: `pyarrow.orc`, one thread (ORC has no thread setting in pyarrow); timestamps come back in nanoseconds and are cast back (a cast that would lose data counts as a difference). **Lance**: `pylance` 15.0.0 default settings; its thread count cannot be set, so its one-thread rows are CPU time.",
+            "- **DBN**: records as `bench/dbn.py` maps them. **DBN zstd 3**: the file Databento's own encoder writes with zstd (the zstd library's default level, 3). **DBN zstd 19**: the same bytes compressed by the zstandard library at level 19.",
+            "- Every line is read back with its own reader and compared with the source bit for bit before it is timed; a `-` in a table means the format could not hold the file, that no figure exists, or that its read returned other rows than Aura's (marked invalid in the results JSON); a `*` marks a read whose five timed runs spread over 1.5x (slowest / fastest; for a type total: any of its files), measured on a shared machine, so the median is unsure. Window reads use the format's own pushdown where it has one (Parquet row-group filters, a Vortex expression on the stored timestamps, a Lance filter), otherwise the whole file is read and filtered (CSV, IPC, ORC), and tparquet reads the time column and then the row groups that hold the window.", ""]
+    exact_bad = sorted({f"{lab[k]}: {f}" for k, r in files.items() for f, v in r["formats"].items() if v.get("exact") is False})
+    if exact_bad:
+        out += ["Lines that did not give the source back exactly (timed anyway, flagged here): " + "; ".join(exact_bad), ""]
+    skipped = sorted({f for r in files.values() for f, v in r["formats"].items() if "na" in v and f not in ("dbn", "dbn_zst", "dbn_zst19")} | {f for r in files.values() for f, v in r["formats"].items() if "error" in v})
+    if skipped:
+        out += ["Lines with no figure on some file (not installed, or the format could not write it; the reason is in the results JSON): " + ", ".join(skipped), ""]
+
+    # ---- access patterns
+    acc = {k: r["access"] for k, r in files.items() if r.get("access")}
+    if acc:
+        names_a = {"parquet_zstd19": "Parquet zstd 19", "parquet_zstd19_tuned": "Parquet zstd 19 tuned", "vortex": "Vortex", "vortex_compact": "Vortex compact", "lance": "Lance", "aura": "Aura"}
+        for part, title, descr in (("random", "Random access: 1,000 random rows", "Parquet reads the row groups that hold the rows and takes them; Vortex and Lance take by row number; Aura reads by row number (`rows=`): the blocks that hold the rows are decoded whole, each once, and the rows taken."),
+                                   ("filter", "One equality filter", "`filters=` (Parquet), an expression (Vortex), `filter=` (Lance), `where=` (Aura); the column and value are the ones whose share of rows is nearest 1% among the integer, text and boolean columns; every line returns the same number of rows or is not timed.")):
+            out += [f"## {title}", "", descr + " One thread, files in RAM, CPU time in milliseconds.", "",
+                    "| File | Filter | " + " | ".join(names_a.values()) + " | Aura / Vortex |", "| :--- | :--- | " + " | ".join("---:" for _ in names_a) + " | ---: |"]
+            for k, a_ in acc.items():
+                res_ = a_.get(part, {}).get("results", {})
+                if not res_:
+                    continue
+                flt = f"{a_['filter'].get('column')} == {a_['filter'].get('value')!r} ({100 * a_['filter'].get('share', 0):.2f}% of rows)" if part == "filter" else "1,000 rows"
+                vals = {f: (res_[f]["cpu_median_s"] * 1e3 if f in res_ and "cpu_median_s" in res_[f] else None) for f in names_a}
+                out.append(f"| {lab[k]} | {flt} | " + " | ".join(f"{vals[f]:,.1f}" if vals[f] else "-" for f in names_a) + f" | {ratio(vals['aura'], vals['vortex'])} |")
+            out.append("")
+
+    # ---- losses
+    out += ["## Where Aura loses", "",
+            "Every file and metric in which a competitor is smaller or faster than Aura. Ratio = Aura / best competitor "
+            "(above 1 is a loss). Uncompressed DBN and uncompressed Arrow IPC are the in-memory forms on disk: a read of them is a view of the bytes, so "
+            "they are left out of the read rows of this table (their reads are in the read tables, their size and write time are compared here). "
+            "The uses of Aura's default line only are compared; the opt-in book form is not a competitor.", "",
+            "| File | Metric | Aura | Best competitor | Competitor | Aura / competitor |", "| :--- | :--- | ---: | ---: | :--- | ---: |"]
+    losses = []
+    names = dict(FORMATS)
+
+    def consider(k: str, metric: str, aura, others: dict, unit: str, scale: float = 1.0) -> None:
+        if not aura:
+            return
+        best = min(((v, f) for f, v in others.items() if v), default=None)
+        if best and best[0] < aura:
+            losses.append((aura / best[0], f"| {lab[k]} | {metric} | {aura * scale:,.2f} {unit} | {best[0] * scale:,.2f} {unit} | {names.get(best[1], best[1])} | {aura / best[0]:.2f}x |"))
+    for k, r in files.items():
+        fm = r["formats"]
+        consider(k, "size", fm.get("aura", {}).get("bytes"), {f: fm.get(f, {}).get("bytes") for f, _ in FORMATS if f not in ("aura", "aura_fold")}, "B")
+        consider(k, "write", fm.get("aura", {}).get("write_s"), {f: fm.get(f, {}).get("write_s") for f, _ in FORMATS if f not in ("aura", "aura_fold")}, "ms", 1e3)
+        for key, th in (("timing_1t", "1 thread"), ("timing_mt", "4 threads")):
+            for op in ("full", "window", "column"):
+                v = {f: t_read(r, key, op, f, key == "timing_1t") for f, _ in FORMATS if f not in ("aura_fold", "ipc_none", "dbn")}
+                consider(k, f"{op} read, {th}", v.pop("aura"), v, "ms", 1e3)
+        for part in ("random", "filter"):
+            rr = (r.get("access") or {}).get(part, {}).get("results", {})
+            v = {f: (x.get("cpu_median_s")) for f, x in rr.items()}
+            if "aura" in v:
+                consider(k, f"access: {'1,000 random rows' if part == 'random' else 'equality filter'}", v.pop("aura"), v, "ms", 1e3)
+        bc = r.get("book_columns", {}).get("formats")
+        if bc:
+            for metric, getter, unit in (("book decode", lambda x: x.get("decode", {}).get("cycles"), "cyc/update"),
+                                         ("book memory", lambda x: x.get("memory_bytes_per_update"), "B/update"),
+                                         ("book replay (batched)", lambda x: x.get("replay_batched", {}).get("cycles"), "cyc/update")):
+                v = {f: getter(x) for f, x in bc.items()}
+                if metric == "book decode":
+                    v.pop("dbn", None)  # uncompressed DBN is the in-memory form: its "decode" is a view, not a decode
+                consider(k, metric, v.pop("aura", None), v, unit)
+    for _, line in sorted(losses, key=lambda x: -x[0]):
+        out.append(line)
+    if not losses:
+        out.append("| - | none | - | - | - | - |")
+    out.append("")
+    return "\n".join(out) + "\n"
+
+
+def scenario_tables(files: dict, lab: dict) -> list[str]:
+    ids = [k for k, r in files.items() if isinstance(r.get("scenarios"), dict) and "results" in r["scenarios"]]
+    if not ids:
+        return []
+    out = ["## Realistic replay scenarios", "",
+           "The best-case replay of the four-column table keeps the book in the L1 cache and reads the answers while they are hot. "
+           "These scenarios change one thing at a time. Each line is its own measurement (user-space cycles, instructions and branch "
+           "misses per update row from perf_event_open, one pinned thread, files in RAM) and no line is added to another. Machine: "
+           "L1 32 KB and L2 512 KB per core, L3 32 MB shared. DBN's loops write one answer per message, Aura's one per update row.", ""]
+    names = {"aura": "Aura", "dbn_plain": "DBN, plain loop", "dbn_optimised": "DBN, optimised loop", "aura_whole": "Aura, whole file then replay",
+             "aura_blocks": "Aura, block by block", "dbn_zst_plain": "DBN+zstd, plain loop", "dbn_zst_optimised": "DBN+zstd, optimised loop"}
+    titles = {"s1_best": "1. Best case (arrays in RAM, one book, answers read hot)", "s2_full_output": "2. Answers written to full-length arrays, not read again",
+              "s3_strategy": "3. A strategy between updates (time column, spread, sizes at both bests, data-dependent branch, 64 KB state)",
+              "s4_one_pass": "4. One pass from the file: decode and apply, end to end (its own line, not added to the others)",
+              "s5_decode_once": "5. Decode once, replay 10 times: cycles per update row per pass of the whole",
+              "s6_many_books": "6. Many books at once (copies of the same day as K symbols, interleaved; lines of the first run)"}
+    for k in ids:
+        sc = files[k]["scenarios"]
+        sz = sc["sizes"]
+        out += [f"### {lab[k]}", "",
+                f"Update rows {sc['rows']:,}, DBN records {sc['dbn_records']:,}, messages {sc['dbn_messages']:,}. Where the data lives: Aura's book state is "
+                f"{sz['aura_book_state_bytes']:,.0f} B (L1 32 KB, L2 512 KB) and its arrays stream {sz['aura_arrays_stream_bytes'] / 1e6:,.1f} MB; DBN's records stream "
+                f"{sz['dbn_stream_bytes'] / 1e6:,.1f} MB, its plain book is {sz['dbn_plain_book_bytes'] / 1e3:,.0f} KB and the optimised loop's {sz['dbn_optimised_book_bytes'] / 1e3:,.0f} KB; "
+                f"the strategy's state is {sz['strategy_state_bytes'] / 1e3:,.0f} KB. "
+                f"Strategy counters agree across formats: {'yes' if sc['strategy_checksums']['equal'] else 'NO (snapshot messages are applied row by row differently: DBN clears first, Aura after the group)'}. "
+                f"Cache-miss counter: {'available' if sc['cache_miss_counter'] else 'not available or counted nothing on this CPU'}. Core {sc['core']}, load {sc['loadavg_before']}, commit {sc['commit']}.", ""]
+        for scen, title in titles.items():
+            rows = [r for r in sc["results"] if r["scenario"] == scen]
+            if not rows:
+                continue
+            out += [f"**{title}**", ""]
+            if scen == "s6_many_books":
+                out += ["Copies of the same day, so the data is identical for every symbol: real symbols differ. Round robin by group (Aura) or message (DBN). Because the copies repeat the same data back to back, branch predictors and caches are helped in a way different symbols would not allow (the branch misses fall as K grows).", "",
+                        "| Format | K | cycles / row | instructions / row | branch misses / row | what lives where |", "| :--- | ---: | ---: | ---: | ---: | :--- |"]
+                for r in rows:
+                    out.append(f"| {names.get(r['format'], r['format'])} | {r['K']} | {r['cycles']:,.2f} | {r['instructions']:,.1f} | {r['branch_misses']:.4f} | {r['memory'].split(';', 1)[-1].strip()} |")
+            else:
+                out += ["| Format | cycles / row | min | instructions / row | branch misses / row | what it does |", "| :--- | ---: | ---: | ---: | ---: | :--- |"]
+                for r in rows:
+                    out.append(f"| {names.get(r['format'], r['format'])} | {r['cycles']:,.2f} | {r['cycles_min']:,.2f} | {r['instructions']:,.1f} | {r['branch_misses']:.4f} | {r['label']} |")
+            out.append("")
+        ar = files[k].get("arrow")
+        if isinstance(ar, dict) and "results" in ar:
+            out += ["**Arrow as the in-memory form** (the columns a Parquet read gives, replayed by C loops over the Arrow buffers; no Python in a timed loop)", "",
+                    "Arrow is a general table layout. The loops below show what using it for one job takes: a pass to learn the tick, and either a position found per update from a floating-point price or a one-time conversion pass. "
+                    f"The three variants' answers agree on the grid: {'yes' if ar.get('answers_agree') else 'NO'}.", "",
+                    "| Variant | cycles / row | instructions / row | branch misses / row | memory bytes per update (columns read + new) | what it is |", "| :--- | ---: | ---: | ---: | ---: | :--- |"]
+            for r in ar["results"]:
+                mb_ = r.get("memory_bytes_per_row")
+                mem = f"{mb_['columns_read']:.2f} + {mb_['extra']}" if mb_ else (f"+ {r['new_bytes_per_row']} (new array)" if "new_bytes_per_row" in r else "-")
+                out.append(f"| {r['variant']} | {r['cycles']:,.2f} | {r['instructions']:,.1f} | {r['branch_misses']:.4f} | {mem} | {r['label']} |")
+            out.append("")
+    out += ["What none of these measure: a real strategy (the one here is a stand-in that touches 64 KB and branches on the data), real multi-symbol data "
+            "(the K copies are the same day, so their branches and cache lines repeat in a way different symbols would not), the network or disk, or a "
+            "tuned replay written by someone who knows each format well. Arrow and DBN are good formats built for wider jobs than this one; "
+            "the conversion pass of the Arrow variant is what a format built for books saves, and it is a one-time cost that can be amortised "
+            "when the same day is replayed many times (scenario 5).", ""]
+    return out
+
+
+SCEN3_CODE = {
+    "3a": ["for each update row: apply it (inline step), then", "    strategy(best bid, best ask, both sizes, time)", "(the strategy runs once per update row)"],
+    "3b": ["answers = batch_apply(4096 rows)          # one library call", "for each answer: strategy(answer, time)   # a second loop over the buffers", "(same strategy calls as 3a, in two passes)"],
+    "3c": ["for each message: apply all its rows (no best needed in between)", "    strategy(best bid, best ask, sizes, time)   # once, at the message's last row", "(the book is only consistent at the end of a message)"],
+    "3d": ["for each update row: apply it; if bid level, ask level or a size at the best changed:", "    strategy(...)", "(from the step's outputs, or by comparing neighbours in the batch's answer buffers)"],
+    "3e": ["answers = batch_apply(4096 rows)", "mask_A, mask_B = condition(answers)   # no branches, compiler-vectorised, packed into bits", "for each set bit: do the strategy's state write   # (i) plus a branch-free write for the neither rows, (ii) triggers only"],
+    "3f": ["for each ask time (1 ms, 100 ms, 1 s):  apply the updates up to it with the cheapest loop", "    best = find_best(book)    # Aura: scan from the top of the block, or read the batch's best", "    strategy(best, sizes, ask time)"],
+}
+
+
+def scen3_variants(files: dict, lab: dict) -> list[str]:
+    ids = [k for k, r in files.items() if isinstance(r.get("scenarios"), dict) and any(x["scenario"].startswith("s3a") for x in r["scenarios"].get("results", []))]
+    if not ids:
+        return []
+    out = ["## Scenario 3 variants (the strategy made cheaper)", "",
+           "Same strategy code in every variant (the strategy is a stand-in: it reads the update's time, the spread and the sizes at both bests, takes a data-dependent branch and touches a 64 KB state array). "
+           "Every line is cycles per UPDATE ROW. **Book** is the same loop run with the strategy call left out (the apply and the answers consumed); **strategy** is the difference between the two runs. "
+           "Columns: cycles median (min), instructions and branch misses per row. A checksum of the strategy's state decides equality: it is equal across formats and, where stated, equal to 3a.", ""]
+    out += ["**3b, 3d and 3e are caller-side attempts**: ways to write the caller's own loop, not library features and not verdicts on the ideas (the batched call, the top-changed test and the trigger mask are written here in plain C by the benchmark, not offered by Aura).", ""]
+    for k in ids:
+        sc = files[k]["scenarios"]
+        rows = sc["rows"]
+        res = {(x["scenario"], x["format"]): x for x in sc["results"]}
+        chk = sc.get("s3_checks_equal", {})
+        s3e, s3f = sc.get("s3e", {}), sc.get("s3f", {})
+        tc = sc.get("top_changed_rows", {})
+        msgs = sc["dbn_messages"]
+        out += [f"### {lab[k]}", "",
+                f"{rows:,} update rows in {msgs:,} messages ({rows / msgs:.2f} rows per message). Rows that change the top (best bid level, best ask level or a size at the best): "
+                f"{tc.get('aura', 0):,} ({100.0 * tc.get('aura', 0) / rows:.1f}% of rows; DBN counts {tc.get('dbn_plain', 0):,}). "
+                f"3e: the strategy's trigger outcome (A or B) occurs in {100 * s3e.get('trigger_share_of_rows', 0):.1f}% of rows. "
+                f"Checksums equal: 3a across formats {bool(chk.get('3a_across_formats'))}, 3b equals 3a {bool(chk.get('3b_equals_3a'))}, 3c across formats {bool(chk.get('3c_across_formats'))}, "
+                f"3d across formats and both Aura paths {bool(chk.get('3d_across_formats_and_paths'))}, 3e(i) equals 3a {bool(s3e.get('exact_equals_3a'))} (Aura) / {bool(s3e.get('dbn_equals_3a'))} (DBN), "
+                f"3f equal to the tracked-best reference at 1 ms / 100 ms / 1 s: {[bool(v) for v in s3f.get('equal_1ms_100ms_1s', [])]}. Snapshot books are replayed differently row by row (DBN clears first, Aura after the group), so equality can fail on them.", ""]
+
+        def line(variant: str, scen: str, fmt: str, base: tuple | None, label: str, per_ask: float | None = None) -> str | None:
+            x = res.get((scen, fmt))
+            if not x:
+                return None
+            b = res.get(base) if base else None
+            bcyc = b["cycles"] if b else None
+            book = f"{bcyc:,.1f}" if bcyc is not None else "-"
+            strat = f"{x['cycles'] - bcyc:,.1f}" if bcyc is not None else "-"
+            pa = f"{x['cycles'] * per_ask:,.0f}" if per_ask else "-"
+            return (f"| {variant} | {label} | {x['cycles']:,.2f} ({x['cycles_min']:,.2f}) | {x['instructions']:,.1f} | {x['branch_misses']:.4f} | {book} | {strat} | {pa} |")
+        for code, scen, items in (
+            ("3a", "s3a_each_row", [("aura", "Aura, inline step"), ("dbn_plain", "DBN, plain loop"), ("dbn_optimised", "DBN, optimised slots (scalar)")]),
+            ("3b", "s3b_batch_then_strategy", [("aura", "Aura, batch then strategy"), ("dbn_optimised", "DBN, optimised 8-record loop into a ring, then strategy")]),
+            ("3c", "s3c_per_message", [("aura", "Aura, once per message"), ("dbn_plain", "DBN, plain loop"), ("dbn_optimised", "DBN, optimised slots (scalar)")]),
+            ("3d", "s3d_top_changed", [("aura", "Aura, compare in the step loop"), ("aura_batch", "Aura, compare neighbours in the batch buffers"), ("dbn_plain", "DBN, plain loop"), ("dbn_optimised", "DBN, optimised slots (scalar)")]),
+        ):
+            out += [f"**{code}**", "", "```", *SCEN3_CODE[code], "```", "",
+                    "| Variant | Format | cycles / row (min) | instructions / row | branch misses / row | book part | strategy part | cycles per message |", "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            for fmt, label in items:
+                ln = line(code, scen, fmt, (scen, fmt + "_nostrategy"), label, per_ask=(rows / msgs if code == "3c" else None))
+                if ln:
+                    out.append(ln)
+            out.append("")
+        out += ["**3e**", "", "```", *SCEN3_CODE["3e"], "```", "",
+                "| Variant | Format | cycles / row (min) | instructions / row | branch misses / row | book part (3b batch) | strategy part | - |", "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for fmt, label, base in (("aura_exact", "Aura, (i) same result as 3a", ("s3b_batch_then_strategy", "aura_nostrategy")), ("aura_triggers_only", "Aura, (ii) acts on triggers only", ("s3b_batch_then_strategy", "aura_nostrategy")),
+                                 ("dbn_optimised_exact", "DBN, (i)", ("s3b_batch_then_strategy", "dbn_optimised_nostrategy")), ("dbn_optimised_triggers_only", "DBN, (ii)", ("s3b_batch_then_strategy", "dbn_optimised_nostrategy"))):
+            ln = line("3e", "s3e_trigger_mask", fmt, base, label)
+            if ln:
+                out.append(ln)
+        out.append("")
+        asks = s3f.get("asks", [0, 0, 0])
+        out += ["**3f** (asks at fixed times of the file's time column; per-ask figures are cycles per ask)", "", "```", *SCEN3_CODE["3f"], "```", "",
+                "| Ask period | Asks | rows between asks | Format | cycles / row (min) | instructions / row | branch misses / row | book part | strategy part | cycles per ask |", "| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for t, (tag, nm) in enumerate((("1ms", "1 ms"), ("100ms", "100 ms"), ("1s", "1 s"))):
+            scen = f"s3f_ask_{tag}"
+            na = asks[t] if t < len(asks) else 0
+            for fmt, label in (("aura_apply_scan", "Aura apply only + scan"), ("aura_batch_best", "Aura batch call + best at the ask"), ("aura_step", "Aura inline step tracking the best"), ("dbn_plain", "DBN plain loop")):
+                x = res.get((scen, fmt))
+                if not x:
+                    continue
+                b = res.get((scen, fmt + "_nostrategy"))
+                pa = x["cycles"] * rows / na if na else 0
+                out.append(f"| {nm} | {na:,} | {rows / na if na else 0:.2f} | {label} | {x['cycles']:,.2f} ({x['cycles_min']:,.2f}) | {x['instructions']:,.1f} | {x['branch_misses']:.4f} | "
+                           f"{b['cycles'] if b else float('nan'):,.1f} | {(x['cycles'] - b['cycles']) if b else float('nan'):,.1f} | {pa:,.0f} |")
+        out.append("")
+    return out
+
+
+def many_books_tables(files: dict, lab: dict) -> list[str]:
+    ids = [k for k, r in files.items() if isinstance(r.get("scenarios"), dict) and any(x["scenario"] == "s6_many_books_offsets" for x in r["scenarios"].get("results", []))]
+    if not ids:
+        return []
+    out = ["## Scenario 6: many books at once, identical copies against offset copies", "",
+           "K symbols each replay a window of a quarter of the day (a quarter of its groups for Aura, messages for DBN) with their own book. "
+           "**Identical copies (flattering):** every symbol starts at the beginning of the day and the symbols alternate in strict round robin, so the same update arrives K times in a row and the branch predictor and the caches learn it "
+           "(this is why more books looked cheaper per row; that figure cannot be quoted). "
+           "**Offset copies:** symbol k starts at unit floor(k * U / K) of the day and wraps around the end, its book at its start is rebuilt before timing, and the symbols' units are interleaved by a fixed pseudo-random order "
+           "(a seeded xorshift stream, the same for every format), so adjacent updates are unrelated. The symbols are still the same day at different offsets, not different instruments. "
+           "Aura's loop walks by message (group by group, each symbol's book switched once per message); the DBN loops walk by message too. "
+           "Check: the answers of the interleaved run equal the answers of the same symbols replayed one after the other. Books' total bytes are in the last column against L2 0.5 MB and L3 32 MB.", ""]
+    names = {"aura": "Aura", "dbn_plain": "DBN, plain loop", "dbn_optimised": "DBN, optimised slots (scalar)"}
+    for k in ids:
+        sc = files[k]["scenarios"]
+        res = {(x["scenario"], x["format"], x["K"]): x for x in sc["results"]}
+        out += [f"### {lab[k]}", "", f"Interleaved equals one-after-the-other for every line: {bool(sc.get('many_books_check_equal'))}.", "",
+                "| Format | K | cycles identical (flattering) | cycles offsets | instr identical | instr offsets | branch misses identical | branch misses offsets | books total bytes |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"]
+        for fmt in ("aura", "dbn_plain", "dbn_optimised"):
+            for K in (1, 8, 64, 256):
+                a, b = res.get(("s6_many_books_identical", fmt, K)), res.get(("s6_many_books_offsets", fmt, K))
+                if not a or not b:
+                    continue
+                import re as _re
+                pat = {"aura": r"Aura \d+ B each = ([\d.]+) MB", "dbn_plain": r"DBN plain \d+ B each = ([\d.]+) MB", "dbn_optimised": r"DBN optimised \d+ B each = ([\d.]+) MB"}[fmt]
+                m = _re.search(pat, b["memory"])
+                seg = f"{m.group(1)} MB" if m else "-"
+                out.append(f"| {names[fmt]} | {K} | {a['cycles']:,.2f} | {b['cycles']:,.2f} | {a['instructions']:,.1f} | {b['instructions']:,.1f} | {a['branch_misses']:.4f} | {b['branch_misses']:.4f} | {seg} |")
+        out.append("")
+    return out
+
+
+THEMES = {"light": {"ink": "#1f2328", "muted": "#59636e", "grid": "#d1d9e0", "base": "#8c959f",
+                    "series": ["#2a78d6", "#eb6834", "#1baf7a", "#8957e5"]},
+          "dark": {"ink": "#f0f6fc", "muted": "#9198a1", "grid": "#30363d", "base": "#6e7681",
+                   "series": ["#3987e5", "#d95926", "#199e70", "#a371f7"]}}
+
+
+def svg(files: dict, theme: str) -> str:
+    """Grouped horizontal bars: file size relative to Parquet default (the 1x line), per file and in total. The labels
+    round up, so they never flatter Aura."""
+    c = THEMES[theme]
+    lab = labels(files)
+    ids = [k for k in files if "formats" in files[k] and all("bytes" in files[k]["formats"].get(f, {}) for f in (BASE, "aura", "parquet_zstd19_tuned", "tparquet"))]
+    series = [("aura", "Aura"), ("tparquet", "tparquet"), ("parquet_zstd19_tuned", "Parquet zstd 19 tuned")]
+    if all("bytes" in files[k]["formats"].get("vortex_compact", {}) for k in ids):
+        series.append(("vortex_compact", "Vortex compact"))
+    keys = [k for k, _ in series] + [BASE]
+    items = [(lab[k], {f: files[k]["formats"][f]["bytes"] for f in keys}) for k in ids]
+    items.append((f"All {len(ids)} files", {f: sum(files[k]["formats"][f]["bytes"] for k in ids) for f in keys}))
+    rel = [{f: v[f] / v[BASE] for f, _ in series} for _, v in items]
+    top = float(int(max(1.0, max(max(x.values()) for x in rel)) * 2) + 1) / 2
+    left, width, right = 190, 420, 52
+    bar, gap, grp = 7, 2, 14
+    gh = len(series) * bar + (len(series) - 1) * gap + grp
+    y0 = 70
+    h = y0 + len(items) * gh - grp + 30
+    W = left + width + right
+    sx = width / top
+
+    def path(x, y, w, hh, r=3.0):
+        r = min(r, w, hh / 2)
+        return f"M{x:.1f},{y:.1f}h{w - r:.1f}a{r},{r} 0 0 1 {r},{r}v{hh - 2 * r:.1f}a{r},{r} 0 0 1 {-r},{r}h{-(w - r):.1f}z"
+
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{h}" viewBox="0 0 {W} {h}" '
+         'font-family="-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="12" '
+         'role="img" aria-label="File size relative to Parquet, per file">',
+         f'<text x="0" y="17" font-size="15" font-weight="600" fill="{c["ink"]}">File size relative to Parquet zstd 19</text>',
+         f'<text x="0" y="36" fill="{c["muted"]}">1x = Parquet zstd 19 (default settings otherwise). Shorter is smaller.</text>']
+    lx = 0.0
+    for i, (_, name) in enumerate(series):
+        o.append(f'<rect x="{lx:.1f}" y="47" width="10" height="10" rx="2" fill="{c["series"][i]}"/><text x="{lx + 15:.1f}" y="56" fill="{c["ink"]}">{name}</text>')
+        lx += 15 + 6.6 * len(name) + 20
+    bottom = y0 + len(items) * gh - grp
+    t = 0.0
+    while t <= top + 1e-9:
+        x = left + t * sx
+        o.append(f'<line x1="{x:.1f}" y1="{y0 - 6}" x2="{x:.1f}" y2="{bottom + 4}" stroke="{c["base"] if t in (0.0, 1.0) else c["grid"]}" stroke-width="1" shape-rendering="crispEdges"/>')
+        o.append(f'<text x="{x:.1f}" y="{bottom + 20}" text-anchor="middle" fill="{c["muted"]}">{t:g}x</text>')
+        t += 0.5
+    for gi, ((label, _), r) in enumerate(zip(items, rel)):
+        y = y0 + gi * gh
+        last = gi == len(items) - 1
+        mid = y + (len(series) * bar + (len(series) - 1) * gap) / 2 + 4
+        o.append(f'<text x="{left - 10}" y="{mid:.1f}" text-anchor="end" fill="{c["ink"]}"{" font-weight=\"600\"" if last else ""}>{label}</text>')
+        for i, (f, _) in enumerate(series):
+            yy = y + i * (bar + gap)
+            w = max(r[f] * sx, 1.0)
+            o.append(f'<path d="{path(left, yy, w, bar)}" fill="{c["series"][i]}"/>')
+            if i == 0 or last:
+                o.append(f'<text x="{left + w + 5:.1f}" y="{yy + bar - 0.5:.1f}" font-size="11" fill="{c["ink"] if i == 0 else c["muted"]}"'
+                         f'{" font-weight=\"600\"" if i == 0 else ""}>{math.ceil(r[f] * 100 - 1e-9) / 100:.2f}x</text>')
+    o.append("</svg>")
+    return "\n".join(o) + "\n"
+
+
+README_FORMATS = [("parquet_zstd19", "Parquet zstd 19"), ("tparquet", "tparquet"), ("vortex_compact", "Vortex compact"),
+                  ("vortex", "Vortex"), ("csv_gz6", "CSV.gz")]
+
+
+def _x(v: float) -> str:
+    return f"{v:.2f}x" if v < 10 else f"{v:.1f}x"
+
+
+def readme_sections(files: dict, runs: dict) -> dict:
+    """The README's generated parts: HEADLINE (a few lines of numbers) and TABLES (size, full read, order books).
+    Like with like: the compressed Aura file against the other compressed files (size, decode); the replay arrays
+    against raw DBN records (bytes in memory, replay). A line whose data is missing from the JSON is left out."""
+    lab = labels(files)
+    fl = {k: r for k, r in files.items() if "formats" in r}
+    have = lambda f: all("bytes" in r["formats"].get(f, {}) for r in fl.values())  # noqa: E731
+    fmts = [(f, n) for f, n in README_FORMATS if have(f)]
+    tot = {f: sum(r["formats"][f]["bytes"] for r in fl.values()) for f, _ in fmts + [("aura", "Aura")] if have(f)}
+    head: list[str] = []
+    if "aura" in tot and BASE in tot:
+        per = [r["formats"][BASE]["bytes"] / r["formats"]["aura"]["bytes"] for r in fl.values()]
+        others = ", ".join(f"{_x(tot[f] / tot['aura'])} smaller than {n}" for f, n in fmts if f != BASE and tot[f] > tot["aura"])
+        head.append(f"- **{_x(tot[BASE] / tot['aura'])} smaller than Parquet zstd 19** over all {len(fl)} files "
+                    f"({_x(min(per))} to {_x(max(per))} per file){'; ' + others if others else ''}.")
+    wsecs = {}
+    for f in [BASE, "tparquet", "vortex_compact", "aura"]:
+        v = [r["formats"].get(f, {}).get("write_s") for r in fl.values()]
+        if v and all(v):
+            wsecs[f] = sum(v)
+    nb_all = sum(r["arrow_bytes"] for r in fl.values())
+    if "aura" in wsecs and BASE in wsecs and nb_all:
+        aura_w = nb_all / wsecs["aura"] / 1e6
+        parts = [f"{_x(wsecs[BASE] / wsecs['aura'])} faster than Parquet zstd 19 ({nb_all / wsecs[BASE] / 1e6:,.0f} MB/s)"]
+        if "tparquet" in wsecs:
+            parts.append(f"{_x(wsecs['tparquet'] / wsecs['aura'])} faster than tparquet ({nb_all / wsecs['tparquet'] / 1e6:,.0f} MB/s)")
+        if "vortex_compact" in wsecs and wsecs["vortex_compact"] > wsecs["aura"]:
+            parts.append(f"{_x(wsecs['vortex_compact'] / wsecs['aura'])} faster than Vortex compact ({nb_all / wsecs['vortex_compact'] / 1e6:,.0f} MB/s)")
+        head.append(f"- **Writes at {aura_w:,.0f} MB/s** of Arrow data — " + ", ".join(parts) + ".")
+    secs = {}
+    for f in [BASE, "tparquet", "vortex", "aura"]:
+        v = [t_read(r, "timing_1t", "full", f) for r in fl.values()]
+        if v and all(v):
+            secs[f] = sum(v)
+    win = {}
+    for f in [BASE, "tparquet", "vortex_compact", "aura"]:
+        v = [t_read(r, "timing_1t", "window", f) for r in fl.values()]
+        if v and all(v):
+            win[f] = sum(v)
+    if "aura" in secs and BASE in secs:
+        names = {BASE: "Parquet zstd 19", "tparquet": "tparquet", "vortex": "Vortex"}
+        faster = [f"{_x(secs[f] / secs['aura'])} faster than {names[f]}" for f in names if f in secs and secs[f] >= secs["aura"]]
+        win_txt = ""
+        if "aura" in win and BASE in win:
+            win_txt = (f"; **{_x(win[BASE] / win['aura'])} faster than Parquet zstd 19** on 1% time-window reads "
+                       f"({nb_all / win['aura'] / 1e6:,.0f} vs {nb_all / win[BASE] / 1e6:,.0f} MB/s)")
+        head.append("- **Full reads " + ", ".join(faster) + "** on one thread ("
+                    f"{nb_all / secs['aura'] / 1e6:,.0f} vs {nb_all / secs[BASE] / 1e6:,.0f} MB/s)" + win_txt + ".")
+    books = [k for k, r in files.items() if "update" in str(r.get("type", "")) and (r.get("book_columns") or {}).get("formats", {}).get("aura")]
+    if books:
+        dec = [(files[k]["book_columns"]["formats"]["aura"].get("decode", {}).get("cycles"),
+                files[k]["book_columns"]["formats"].get("dbn_zst", {}).get("decode", {}).get("cycles"),
+                files[k]["book_columns"]["formats"]["aura"].get("size_bytes_per_update"),
+                files[k]["book_columns"]["formats"].get("dbn_zst", {}).get("size_bytes_per_update")) for k in books]
+        dec = [(a, d, sa, sd) for a, d, sa, sd in dec if a and d and sa and sd]
+        if dec:
+            spd = [d / a for a, d, _, _ in dec]
+            sz = [sd / sa for _, _, sa, sd in dec]
+            head.append(f"- **Order-book decode {_x(min(spd))} to {_x(max(spd))} faster than DBN zstd 3** "
+                        f"({min(a for a, _, _, _ in dec):.1f} to {max(a for a, _, _, _ in dec):.1f} vs "
+                        f"{min(d for _, d, _, _ in dec):.1f} to {max(d for _, d, _, _ in dec):.1f} cycles/update) at "
+                        f"{_x(min(sz))} to {_x(max(sz))} smaller file size (like-for-like compressed).")
+        rep = [(files[k]["book_columns"]["formats"]["aura"].get("replay_batched", {}).get("cycles"),
+                files[k]["book_columns"]["formats"].get("dbn", {}).get("replay_batched", {}).get("cycles")) for k in books]
+        rep = [(a, d) for a, d in rep if a and d]
+        if rep:
+            head.append(f"- **In-memory order-book replay in {min(a for a, _ in rep):.1f} to {max(a for a, _ in rep):.1f} cycles/update** "
+                        f"from Aura's 6–8 B/update replay arrays, against {min(d for _, d in rep):.1f} to "
+                        f"{max(d for _, d in rep):.1f} cycles/update from 56 B/update raw DBN records, on {len(rep)} update books.")
+    out = []
+    env = [e for e, _, _ in runs.values()]
+    if env:
+        e0 = env[0]
+        out.append(f"Measured with `bench/run.py` at commit `{e0.get('git_commit', '?')[:8]}` on "
+                   f"{e0.get('machine', {}).get('cpu', e0.get('cpu', '?'))}, files in RAM, one pinned core for the one-thread "
+                   f"rows; every file read back and compared with its source before timing.")
+        out.append("")
+    if "aura" in tot:
+        cols = [(f, n) for f, n in fmts]
+        out += ["**Size** in MB (10^6 bytes) per data type, and Aura's size as a share of each format's.", "",
+                "| Data | Files | Aura | " + " | ".join(n for _, n in cols) + " | " + " | ".join(f"Aura / {n}" for _, n in cols) + " |",
+                "| :--- | ---: | ---: | " + " | ".join("---:" for _ in cols + cols) + " |"]
+        by: dict = {g: [] for g in GROUPS}
+        for k, r in fl.items():
+            by[group_of(r["type"])].append(k)
+        for g, ks in [(g, by[g]) for g in GROUPS if by[g]] + [("**All**", list(fl))]:
+            t = {f: sum(fl[k]["formats"][f]["bytes"] for k in ks) for f, _ in cols + [("aura", "")]}
+            out.append(f"| {g} | {len(ks)} | {mb(t['aura'])} | " + " | ".join(mb(t[f]) for f, _ in cols) + " | " +
+                       " | ".join(f"{t['aura'] / t[f]:.2f}" for f, _ in cols) + " |")
+        out.append("")
+        rd = [(f, n) for f, n in [(BASE, "Parquet zstd 19"), ("tparquet", "tparquet"), ("vortex", "Vortex"), ("aura", "Aura")]
+              if all(t_read(r, "timing_1t", "full", f) for r in fl.values())]
+        if any(f == "aura" for f, _ in rd):
+            out += ["**Full read**, one thread, file bytes in RAM to Arrow: MB/s of Arrow data, higher is faster.", "",
+                    "| Data | " + " | ".join(n for _, n in rd) + " |", "| :--- | " + " | ".join("---:" for _ in rd) + " |"]
+            for g, ks in [(g, by[g]) for g in GROUPS if by[g]] + [("**All**", list(fl))]:
+                nb = sum(fl[k]["arrow_bytes"] for k in ks)
+                out.append(f"| {g} | " + " | ".join(f"{nb / sum(t_read(fl[k], 'timing_1t', 'full', f) for k in ks) / 1e6:,.0f}" for f, _ in rd) + " |")
+            out.append("")
+    if books:
+        bf = [(f, n) for f, n in [("aura", "Aura"), ("dbn_zst", "DBN zstd 3"), (BASE, "Parquet zstd 19"), ("tparquet", "tparquet"), ("vortex", "Vortex")]
+              if all(f in files[k]["book_columns"]["formats"] for k in books)]
+        num = lambda v, nd=2: "-" if v is None else f"{v:,.{nd}f}"  # noqa: E731
+        out += ["**Order books, the file**: bytes per update on disk and cycles per update to decode the file's bytes in RAM "
+                "into each format's in-memory form (Aura: replay arrays; DBN zstd: DBN records; the others: Arrow).", "",
+                "| Book | " + " | ".join(f"{n} bytes" for _, n in bf) + " | " + " | ".join(f"{n} decode" for _, n in bf) + " |",
+                "| :--- | " + " | ".join("---:" for _ in bf + bf) + " |"]
+        for k in books:
+            fm = files[k]["book_columns"]["formats"]
+            out.append(f"| {lab[k]} | " + " | ".join(num(fm[f].get("size_bytes_per_update")) for f, _ in bf) + " | " +
+                       " | ".join(num(fm[f].get("decode", {}).get("cycles"), 1) for f, _ in bf) + " |")
+        out += ["", "**Order books, in memory**: Aura's replay arrays against raw DBN records (DBN's in-memory form): bytes per "
+                "update, and cycles per update to apply every update and have the best bid and ask after each.", "",
+                "| Book | Aura bytes | DBN bytes | Aura replay | DBN replay, plain loop | DBN replay, optimised loop |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: |"]
+        for k in books:
+            fm = files[k]["book_columns"]["formats"]
+            a, d = fm.get("aura", {}), fm.get("dbn", {})
+            out.append(f"| {lab[k]} | {num(a.get('memory_bytes_per_update'))} | {num(d.get('memory_bytes_per_update'))} | "
+                       f"{num(a.get('replay_batched', {}).get('cycles'))} | {num(d.get('replay_batched', {}).get('cycles'))} | "
+                       f"{num(d.get('replay_batched_optimised', {}).get('cycles'))} |")
+        out.append("")
+    return {"HEADLINE": "\n".join(head), "TABLES": "\n".join(out).rstrip("\n")}
+
+
+def write_readme(path: str, parts: dict) -> None:
+    """Replace the text between `<!-- NAME:BEGIN ... -->` and `<!-- NAME:END -->` in the README for each part."""
+    p = pathlib.Path(path)
+    s = p.read_text()
+    for name, body in parts.items():
+        a, b = s.find(f"<!-- {name}:BEGIN"), s.find(f"<!-- {name}:END -->")
+        if a < 0 or b < a:
+            raise SystemExit(f"{path}: no <!-- {name}:BEGIN --> ... <!-- {name}:END --> markers")
+        a = s.index("-->", a) + 3
+        s = s[:a] + "\n" + body + "\n" + s[b:]
+    p.write_text(s)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("results", nargs="+")
+    ap.add_argument("--out", help="Markdown file to write (every table)")
+    ap.add_argument("--readme", help="README to update: the parts between its HEADLINE and TABLES markers")
+    ap.add_argument("--svg", help="write <stem>-light.svg and <stem>-dark.svg (the README size chart) from the same JSON")
+    ap.add_argument("--no-private-in-svg", action="store_true", help="leave private feeds out of the chart")
+    a = ap.parse_args()
+    if not (a.out or a.readme or a.svg):
+        ap.error("nothing to write: give --out, --readme or --svg")
+    files, runs = load(a.results)
+    if a.out:
+        pathlib.Path(a.out).write_text(tables(files, runs))
+        print("wrote", a.out)
+    if a.readme:
+        write_readme(a.readme, readme_sections(files, runs))
+        print("updated", a.readme)
+    if a.svg:
+        sv = {k: v for k, v in files.items() if not (a.no_private_in_svg and "_priv_" in k)}
+        p = pathlib.Path(a.svg)
+        for theme in THEMES:
+            p.with_name(f"{p.stem}-{theme}.svg").write_text(svg(sv, theme))
+            print("wrote", p.with_name(f"{p.stem}-{theme}.svg"))
+
+
+if __name__ == "__main__":
+    main()
